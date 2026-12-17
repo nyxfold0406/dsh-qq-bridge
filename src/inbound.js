@@ -10,6 +10,7 @@
 //   控制词（/状态 /任务 /日程 /待办 /插队 /排队 /多条开始 /多条结束 /模型 /群模型 /导入表情 挂了 我在电脑前了）→ 桥自己答
 //   其余 → 投给绑定的会话
 import http from 'node:http'
+import path from 'node:path'
 
 /**
  * @param {object} deps 见 src/bridge.js 的调用处
@@ -34,6 +35,7 @@ export function createInbound(deps) {
     promptSession,
     hangupToSwitchboard,
     imagePart,
+    receiveFile,
     saveImageToInbox,
     transcribeVoice,
     expandForward,
@@ -64,6 +66,60 @@ export function createInbound(deps) {
       `正在收多条：${messageBatch.items.length} 条字${imgs}（起于${when}）。\n` +
       '发 /多条结束 一起发出去；/多条取消 丢掉。'
     )
+  }
+
+  function unescapeCQ(value) {
+    return String(value)
+      .replace(/&#91;/g, '[')
+      .replace(/&#93;/g, ']')
+      .replace(/&#44;/g, ',')
+      .replace(/&amp;/g, '&')
+  }
+
+  /**
+   * File segments from an OneBot event. NapCat normally posts `message` as an
+   * array of segments; if a build posts the CQ-code string form instead, parse
+   * the file tokens out of it the same way.
+   */
+  function fileSegmentsOf(event) {
+    const msg = event?.message
+    if (Array.isArray(msg)) return msg.filter((seg) => seg && seg.type === 'file')
+    const raw =
+      typeof msg === 'string'
+        ? msg
+        : typeof event?.raw_message === 'string'
+          ? event.raw_message
+          : ''
+    const out = []
+    const re = /\[CQ:file((?:,[^\]]*)?)\]/g
+    let match
+    while ((match = re.exec(raw)) !== null) {
+      const data = {}
+      for (const pair of String(match[1] || '').split(',')) {
+        const eq = pair.indexOf('=')
+        if (eq <= 0) continue
+        data[pair.slice(0, eq).trim()] = unescapeCQ(pair.slice(eq + 1))
+      }
+      out.push({ type: 'file', data })
+    }
+    return out
+  }
+
+  /** <bound workspace>/inbox/qq_files; bridge data dir as a last resort. */
+  async function fileInboxDir() {
+    try {
+      const { rows } = await sessionRows(false)
+      const sid = String(state.sessionId || '')
+      const row = rows.find((r) => String(r.sessionId) === sid)
+      if (row && row.cwd) return path.join(row.cwd, 'inbox', 'qq_files')
+    } catch (error) {
+      log.warn?.(
+        `bridge: couldn't resolve the session cwd for QQ files: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
+    }
+    return path.join(cfg.dataDir, 'inbox', 'qq_files')
   }
 
   /**
@@ -222,7 +278,55 @@ export function createInbound(deps) {
       }
     }
 
+    // QQ documents: NapCat already holds the uploaded bytes on this machine and
+    // get_file resolves the opaque file_id to that path. Copy the file into the
+    // bound workspace so the session can open it with its normal file tools —
+    // without this the model only ever saw the raw [CQ:file,…] placeholder.
+    const fileSegs = fileSegmentsOf(event)
+    const receivedFiles = []
+    const failedFiles = []
+    if (fileSegs.length > 0) {
+      const destDir = await fileInboxDir()
+      for (const seg of fileSegs) {
+        const shownName = String(seg?.data?.file_name || seg?.data?.file || '文件')
+        try {
+          const result = await receiveFile(seg, destDir)
+          if (result?.ok) receivedFiles.push(result)
+          else failedFiles.push({ name: shownName, reason: result?.reason || '未知原因' })
+        } catch (error) {
+          failedFiles.push({
+            name: shownName,
+            reason: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
+      if (failedFiles.length > 0) {
+        log.warn?.(
+          `bridge: QQ file intake failed: ${failedFiles.map((f) => `${f.name}: ${f.reason}`).join('; ')}`,
+        )
+        const why = failedFiles.map((f) => f.reason).filter(Boolean).join('；')
+        sendText(
+          uin,
+          `文件暂无法接收${why ? `（${why}）` : ''}，可以改发图片或文本，或者稍后再试。`,
+        ).catch(() => {})
+      }
+      // The CQ placeholder is noise once the file is on disk — and misleading when it is not.
+      text = text.replace(/\[CQ:file(?:,[^\]]*)?\]/g, '').trim()
+      if (receivedFiles.length > 0) {
+        const note = receivedFiles
+          .map(
+            (f) =>
+              `[QQ 文件已保存到本机：${f.path}（${f.size} 字节，原文件名：${f.name}）。用文件工具读它。]`,
+          )
+          .join('\n')
+        text = text ? `${text}\n${note}` : note
+      }
+    }
+
     if (!text && imageParts.length === 0) {
+      // A failed file already got its own reply above; don't tell him again
+      // that "I only received a file and can't read it".
+      if (failedFiles.length > 0) return
       // Video, files and stickers carry no usable content: say so instead of
       // dropping the message and leaving the owner wondering.
       const kinds = (Array.isArray(event.message) ? event.message : [])

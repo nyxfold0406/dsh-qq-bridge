@@ -1,6 +1,6 @@
 {
   "name": "@nyxfold/dsh-qq-bridge",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "description": "QQ 桥：把 QQ 私聊接到 DeepSeek Harness 会话上（OneBot v11 / NapCat）。零 npm 依赖。",
   "exports": {
@@ -19,6 +19,7 @@
   ],
   "scripts": {
     "smoke": "node scripts/smoke.mjs",
+    "test:file": "node scripts/test-file-intake.mjs",
     "check": "node --check index.js && node --check src/activity.js && node --check src/bridge.js && node --check src/command.js && node --check src/config.js && node --check src/group.js && node --check src/http.js && node --check src/inbound.js && node --check src/log.js && node --check src/media.js && node --check src/model.js && node --check src/napcat.js && node --check src/prompts.js && node --check src/replies.js && node --check src/selfsent.js && node --check src/session.js && node --check src/state.js && node --check src/text.js && node --check src/tools.js && node --check src/util.js"
   },
   "dsh": {
@@ -28,6 +29,14 @@
   },
   "license": "MIT",
   "author": "nyxfold",
+  "homepage": "https://github.com/nyxfold0406/dsh-qq-bridge#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nyxfold0406/dsh-qq-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nyxfold0406/dsh-qq-bridge/issues"
+  },
   "keywords": [
     "dsh",
     "dsh-plugin",

@@ -1,7 +1,7 @@
-# 发布步骤（npm）
+﻿# 发布步骤（npm）
 
 包名：`@nyxfold/dsh-qq-bridge`（作用域包，不跟别人抢名字）
-版本：2.0.0
+版本：2.1.0
 许可：MIT
 
 > 2.0.0 起拆成两个包：
@@ -99,8 +99,8 @@ dsh plugin add @nyxfold/dsh-qq-bridge
 ## 6. 回滚 / 撤包
 
 ```bash
-npm unpublish @nyxfold/dsh-qq-bridge@2.0.0 --force   # 24 小时内有效
-npm deprecate @nyxfold/dsh-qq-bridge@2.0.0 "有严重问题，请用 2.0.1"
+npm unpublish @nyxfold/dsh-qq-bridge@2.1.0 --force   # 24 小时内有效
+npm deprecate @nyxfold/dsh-qq-bridge@2.1.0 "有严重问题，请用 2.1.1"
 ```
 
 超过 24 小时基本只能 `deprecate`（发新版、把旧的标成废弃），名字收不回来。

@@ -37,6 +37,9 @@ export const DEFAULTS = {
   // 真出问题可以改成 false 停掉。
   intakeImages: true,
   imageTimeoutMs: 10_000,
+  // 收文件（QQ 文档消息）：get_file 的超时、落盘上限。
+  fileTimeoutMs: 30_000,
+  maxFileBytes: 50 * 1024 * 1024,
   // 这条消息走的是 QQ：他在不在电脑前不确定，但「不能自己操作电脑」是事实。
   // 只陈述这一点，审批/确认照旧交给他，并让他先问一句在不在。
   remoteHint: true,

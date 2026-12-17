@@ -213,6 +213,7 @@ export function apply(ctx, config) {
     transcribeVoice,
     saveImageToInbox,
     imagePart,
+    receiveFile,
   } = media
   // ------------------------------------- 群聊（src/group.js）---
   const group = createGroup({
@@ -326,6 +327,7 @@ export function apply(ctx, config) {
     promptSession: (...args) => promptSession(...args),
     hangupToSwitchboard: (...args) => hangupToSwitchboard(...args),
     imagePart: (...args) => imagePart(...args),
+    receiveFile: (...args) => receiveFile(...args),
     saveImageToInbox: (...args) => saveImageToInbox(...args),
     transcribeVoice: (...args) => transcribeVoice(...args),
     expandForward: (...args) => expandForward(...args),
@@ -473,4 +475,3 @@ export function apply(ctx, config) {
     }
   }, 'qq.bridge')
 }
-

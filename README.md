@@ -64,7 +64,8 @@ N 递增；旧的那个归档。总机是个干活的普通会话，不是特殊
 
 **问题**：会话正在跑一轮，你的新消息要么被默默排队，要么把当前轮打断——你没得选。
 
-**做法**：检测到忙碌就在 QQ 上回一句「手头那轮还没跑完，消息排着了」；
+**做法**：检测到忙碌就在 QQ 上回一句，并按当前模式说实话：`/排队` 时回
+「手头那轮还没跑完，消息排着了」；`/插队` 时回「手头那轮还没跑完，消息插队了，打断它先回你」。
 `/插队` 让下一条**直接塞给模型**（打断当前轮），`/排队` 恢复等它跑完。
 这个选择存在 `state.json`，重启也记得。挂断类指令永远插队。
 
@@ -97,9 +98,21 @@ N 递增；旧的那个归档。总机是个干活的普通会话，不是特殊
 
 **你得到什么**：手机就能放行。
 
-### 8. 形态：薄、零依赖、自带离线回归
+### 8. QQ 发来的文件会落盘
 
-- 约 4 千行、17 个模块，`src/bridge.js` 只剩不到 400 行装配
+**问题**：QQ 发来的文档以前只以 `[CQ:file,…]` 占位符进入 prompt，模型拿不到文件，也没法读。
+
+**做法**：收到 `file` 段时用 NapCat 的 `get_file` 换到本机路径，复制到绑定会话工作区的
+`inbox\qq_files\`（取不到会话目录时退回桥的 `dataDir\inbox\qq_files`）；文件名清洗掉路径分隔符、
+非法字符和 Windows 保留名，重名加 ` (2)` 不覆盖旧文件；复制后校验字节数，并与消息里声明的
+`file_size` 比对。本地绝对路径写进 prompt，`[CQ:file,…]` 占位符不再进入正文。文件过期、太大
+（默认上限 50 MB）或取不到时，在 QQ 回「文件暂无法接收（原因），可以改发图片或文本」。
+
+**你得到什么**：手机上发来的 Word / PDF / 表格，电脑上的会话能直接用文件工具打开。
+
+### 9. 形态：薄、零依赖、自带离线回归
+
+- 约 5 千行、19 个模块，`src/bridge.js` 约 480 行装配
 - 只用 Node 标准库，**零 npm 依赖**，不用装第三方运行时
 - `node scripts/smoke.mjs` 在本地伪造一个 OneBot 服务端，把
   「收消息 → 路由 → 投递 → 回话」整条链跑一遍，不需要真号
@@ -154,7 +167,7 @@ dsh plugin add @nyxfold/dsh-qq-schedule
 dsh plugin add @nyxfold/dsh-qq-bridge
 
 # 方式 B：从源码拉
-git clone https://github.com/<you>/dsh-qq-bridge.git
+git clone https://github.com/nyxfold0406/dsh-qq-bridge.git
 
 # 挂到 DSH profile（C:\Users\<you>\.dsh\profiles\<profile>\package.json）
 #   dependencies:        "@nyxfold/dsh-qq-bridge": "link:<解压目录>"
@@ -205,6 +218,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-run-at-logon.ps1 `
 | `/多条开始` … `/多条结束` | 攒几条消息，最后一次投给会话（`/结束` 仍兼容） |
 | `我在电脑前了` | 纠正"你在手机上"的默认假设，之后不再提醒 |
 | `/收图 开始` … `/收完了` | 批量收表情进库 |
+| 发一个文件（Word / PDF / 表格等） | 落盘到绑定工作区的 `inbox\qq_files\`，把本地路径交给会话去读 |
 
 八个工具：`qq_send_file`、`qq_status`、`qq_activity`、`qq_list_sessions`、
 `qq_bind_session`、`qq_call_workspace`、`qq_workspaces`、`qq_hangup`。
@@ -227,6 +241,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-run-at-logon.ps1 `
 | `dataDir` | `~/.dsh/qq` | state / bind.log / bridge.log |
 | `switchboardDir` | `Switchboard` | 总机的工作目录名 |
 | `maxChars` | `600` | 单条上限，超了分段 |
+| `maxFileBytes` | `52428800` | 收到的 QQ 文件大小上限（50 MB） |
+| `fileTimeoutMs` | `30000` | 向 NapCat `get_file` 取文件路径的超时（毫秒） |
 | `logLevel` | `info` | 同时写 `dataDir/bridge.log`（2MB 滚动） |
 | `group.*` | 关闭 | 群聊白名单、模型、人设、限流 |
 
@@ -244,6 +260,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-run-at-logon.ps1 `
 | 语音没转文字 | `pythonPath` 指向的解释器有没有 faster-whisper |
 | 群里不回 | `group.allowGroups`、`requireMention`、`maxPerMinute` |
 | 日程/待办没反应 | 是否装了 `@nyxfold/dsh-qq-schedule`，`todoAppDir` 是否指对 |
+| 发的文件读不到 | `bridge.log` 里有没有 `QQ file received` / `file intake failed`；文件是否已过期（QQ 的临时文件会过期） |
 
 排障文件：`state.json`、`bind.log`、`bridge.log`、`last-error.txt`。
 
@@ -258,7 +275,7 @@ src/inbound.js      入站分发：群/白名单/收图/语音/控制词/扩展�
 src/session.js      接线、投递、列会话、开总机、挂断
 src/state.js        state.json、审计、绑定权限
 src/group.js        群聊
-src/media.js        表情/聊天记录/语音/图片
+src/media.js        表情/聊天记录/语音/图片/文件落盘
 src/model.js        /模型 切换 + 本地窗口预警
 src/napcat.js       出站客户端
 src/prompts.js      审批/提问转发
@@ -275,9 +292,10 @@ src/http.js / util.js
 ```powershell
 node --check index.js && node --check src/*.js
 node scripts/smoke.mjs
+node scripts/test-file-intake.mjs
 ```
 
-冒烟测试用临时目录和 6799 端口，不碰线上状态、不连真号。
+冒烟和文件回归都用临时目录，不碰线上状态、不连真号。
 架构见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)，真机回归清单见 [`docs/REGRESSION.md`](./docs/REGRESSION.md)。
 
 ---
@@ -293,6 +311,8 @@ node scripts/smoke.mjs
 - **只有 QQ 发起的回合才镜像回聊天**：你在电脑前直接跟这个会话说的话，不会出现在手机上。
 - **出站黑名单**：`.credentials.yaml`、`.ssh`、`.env`、`*.key`、`.dsh/qq/` 一律拒发。
 - **表情收割不抓内网**：只接受公网 http(s)，读之前先看大小，超 8MB 直接丢。
+- **收文件只落盘不执行**：只从 NapCat 给出的本机路径复制到工作区 `inbox\qq_files\`，文件名清洗
+  防目录穿越，大小受 `maxFileBytes` 限制；不会自动打开或执行收到的文件。
 
 ## 十一、边界与许可
 

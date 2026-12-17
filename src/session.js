@@ -120,17 +120,24 @@ export function createSession({
       }
     }
     const busy = await isSessionBusy(sid)
-    // A busy session would swallow the message until its turn ends. Say so
-    // immediately instead of leaving the owner staring at a silent chat.
-    if (busy && options.quiet !== true) {
-      sendText(state.ownerUin, '收到，这边手头那轮还没跑完，消息排着了，跑完就回你。').catch(() => {})
-    }
     // Hangup-style instructions jump the queue: waiting behind a long turn
     // would make them useless. Everything else follows the /插队 /排队 switch
     // (state.busyMode), so the owner picks what the next message does while a
     // turn is still running.
     const steerWanted = options.steer === true || state.busyMode === 'steer'
     const mode = busy && steerWanted ? 'steer' : 'queue'
+    // A busy session would swallow the message until its turn ends. Say so
+    // immediately instead of leaving the owner staring at a silent chat — and
+    // say what will actually happen: steer interrupts the running turn, queue
+    // waits for it to finish.
+    if (busy && options.quiet !== true) {
+      sendText(
+        state.ownerUin,
+        mode === 'steer'
+          ? '收到，这边手头那轮还没跑完，消息插队了，打断它先回你。'
+          : '收到，这边手头那轮还没跑完，消息排着了，跑完就回你。',
+      ).catch(() => {})
+    }
     const controller = new AbortController()
     // Text and images ride in one prompt: DSH accepts image parts with base64
     // data, so a photo from the phone reaches the session as a real image.

@@ -3,7 +3,7 @@
 // 这些函数都只依赖 NapCat 客户端和配置，不碰会话状态，所以可以单独成型；
 // 由 src/bridge.js 在 groupCfg 就绪后创建一次。
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { DEFAULTS } from './config.js'
 
@@ -295,6 +295,140 @@ export function createMedia({ callApi, log, cfg, groupCfg, recordError }) {
     }
   }
 
+  // ------------------------------------------------------------- file ---
+
+  /**
+   * Make a QQ-supplied file name safe to use as one Windows path component:
+   * no separators, no reserved characters/device names, no trailing dots or
+   * spaces, and short enough for the filesystem. Never returns a path.
+   */
+  function safeFileName(raw) {
+    let name = String(raw || '').split(/[\\/]/).pop() || ''
+    name = name
+      .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/[. ]+$/g, '')
+    if (!name || name === '.' || name === '..') name = `qq-file-${Date.now()}`
+    // Windows refuses CON.docx, NUL, COM1 … even with an extension.
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(name)) name = `_${name}`
+    if (name.length > 150) {
+      const ext = path.extname(name).slice(0, 20)
+      name = name.slice(0, 150 - ext.length) + ext
+    }
+    return name
+  }
+
+  /** First free "<name>", "<stem> (2)<ext>", … in dir — never clobbers an older file. */
+  async function uniqueTarget(dir, name) {
+    const ext = path.extname(name)
+    const stem = name.slice(0, name.length - ext.length)
+    let target = path.join(dir, name)
+    for (let i = 2; i < 1000; i += 1) {
+      try {
+        await stat(target)
+        target = path.join(dir, `${stem} (${i})${ext}`)
+      } catch {
+        return target
+      }
+    }
+    return path.join(dir, `${stem} (${Date.now()})${ext}`)
+  }
+
+  /**
+   * Receive one OneBot `file` segment (a QQ document): ask NapCat where the
+   * uploaded bytes already sit on this machine, copy them into destDir under a
+   * sanitized name, and verify the copy. Returns { ok, path, name, size } on
+   * success or { ok: false, name, reason } for a message the owner can read.
+   */
+  async function receiveFile(seg, destDir) {
+    const data = seg?.data || {}
+    const declared = Number(data.file_size ?? data.size ?? 0) || 0
+    const rawName = String(data.file_name || data.name || data.file || '')
+    const limit =
+      Number(cfg.maxFileBytes) > 0 ? Number(cfg.maxFileBytes) : DEFAULTS.maxFileBytes
+    // get_file accepts the opaque file_id (preferred) or the displayed name.
+    const refs = [data.file_id, data.file].filter(
+      (v, i, all) => v && all.indexOf(v) === i,
+    )
+    let source = ''
+    let metaName = ''
+    let metaSize = 0
+    for (const ref of refs) {
+      try {
+        const info = await callApi(
+          'get_file',
+          { file: String(ref) },
+          Number(cfg.fileTimeoutMs) || DEFAULTS.fileTimeoutMs,
+        )
+        source = String(info?.file || info?.path || '')
+        if (info?.file_name) metaName = String(info.file_name)
+        if (Number(info?.file_size) > 0) metaSize = Number(info.file_size)
+        if (source) break
+      } catch (error) {
+        log.warn?.(
+          `bridge: get_file failed (${String(ref).slice(0, 24)}…): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        )
+      }
+    }
+    // Some NapCat builds put a local path straight on the segment.
+    if (!source) {
+      const candidate = String(data.path || data.url || '')
+      if (candidate && !/^https?:/i.test(candidate)) source = candidate
+    }
+    if (source.startsWith('file://')) {
+      try {
+        source = decodeURIComponent(source.slice(7))
+      } catch {
+        source = source.slice(7)
+      }
+    }
+    const name = safeFileName(metaName || rawName || path.basename(source || ''))
+    if (!source) return { ok: false, name, reason: '拿不到本机路径' }
+    let info
+    try {
+      info = await stat(path.normalize(source))
+    } catch {
+      return { ok: false, name, reason: '文件不存在或已过期' }
+    }
+    if (!info.isFile() || info.size <= 0) return { ok: false, name, reason: '不是可读文件' }
+    if (info.size > limit) {
+      return {
+        ok: false,
+        name,
+        reason: `文件太大（${(info.size / 1024 / 1024).toFixed(1)} MB，上限 ${(limit / 1024 / 1024).toFixed(0)} MB）`,
+      }
+    }
+    await mkdir(destDir, { recursive: true })
+    const target = await uniqueTarget(destDir, name)
+    try {
+      await copyFile(path.normalize(source), target)
+    } catch (error) {
+      return {
+        ok: false,
+        name,
+        reason: `复制失败：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    let written = 0
+    try {
+      written = (await stat(target)).size
+    } catch {
+      written = 0
+    }
+    if (written !== info.size) {
+      await rm(target, { force: true }).catch(() => {})
+      return { ok: false, name, reason: '复制后大小不对' }
+    }
+    if (declared && declared !== written) {
+      log.warn?.(`bridge: file size mismatch for ${name}: declared ${declared}, got ${written}`)
+    }
+    log.info?.(`bridge: QQ file received: ${target} (${written} bytes, declared ${declared || metaSize || '?'})`)
+    return { ok: true, name, path: target, size: written }
+  }
+
   // ------------------------------------------------------------- session ---
 
 
@@ -306,5 +440,7 @@ export function createMedia({ callApi, log, cfg, groupCfg, recordError }) {
     transcribeVoice,
     saveImageToInbox,
     imagePart,
+    safeFileName,
+    receiveFile,
   }
 }
