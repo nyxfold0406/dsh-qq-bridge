@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 // 回归：QQ 文件消息落盘 + prompt 注入本地路径 + 失败回执。
 // 不启动 DSH、不连 NapCat：用一个临时源文件冒充 NapCat get_file 的结果。
 //   node scripts/test-file-intake.mjs
