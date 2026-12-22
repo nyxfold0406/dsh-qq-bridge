@@ -67,7 +67,12 @@ export function apply(ctx, config) {
     maxChars,
     log,
     getOwnerUin: () => ownerUin,
-    onSent: (info) => { lastSend = info },
+    onSent: (info) => {
+      lastSend = info
+      // 真发出去一条消息，才算「上线」的实证（自检消息和普通回复都走这里）。
+      verifiedAt = info?.at || Date.now()
+      verifiedVia = 'message'
+    },
   })
   const { callApi, sendText, sendFile } = napcat
 
@@ -83,6 +88,13 @@ export function apply(ctx, config) {
   let busyMode = 'queue'
   // 最近一次成功发送：掉线时写进错误里，方便判断是不是长消息把它弄死的。
   let lastSend = null
+  // 上线自检：get_login_info 只说明登录态在；真正发得出一条消息才算上线。
+  // selfCheck 是最近一次主动自检的结果；verifiedAt 是最近一次成功发出消息的时间
+  // （自检或任何回复都算）。掉线时清掉，重连后重新自检。
+  let selfCheck = { ok: null, at: 0, error: '' }
+  let selfCheckBusy = false
+  let verifiedAt = 0
+  let verifiedVia = ''
   // 批量收图模式：开着的时候图片只进 inbox，不进会话、不逐张回复。
   // "He is on his phone" note: at most once per hour per bound session.
   let remoteHintSession = ''
@@ -270,18 +282,58 @@ export function apply(ctx, config) {
   })
 
   // -------------------------------------------- 入站分发（src/inbound.js）---
+  /**
+   * 上线自检：往主人 QQ 真发一条消息。sendText 成功才返回，所以只要它
+   * resolve，onSent 就已把 verifiedAt 更新——这就是「发出消息才算上线」。
+   */
+  async function runSelfCheck() {
+    if (selfCheckBusy) return
+    selfCheckBusy = true
+    try {
+      const owner = String(ownerUin || '').trim()
+      if (!owner) {
+        selfCheck = { ok: false, at: Date.now(), error: '还不知道主人的 QQ 号' }
+        return
+      }
+      await sendText(owner, String(cfg.selfCheckText || DEFAULTS.selfCheckText))
+      verifiedVia = 'selfcheck'
+      selfCheck = { ok: true, at: Date.now(), error: '' }
+      log.info?.(`bridge: 上线自检通过，自检消息已发到 ${owner}`)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      selfCheck = { ok: false, at: Date.now(), error: detail }
+      log.warn?.(`bridge: 上线自检没通过：${detail}`)
+      recordError('selfcheck', error).catch(() => {})
+    } finally {
+      selfCheckBusy = false
+    }
+  }
+
   // 桥状态：qq_status 工具和 QQ 上的 /状态 共用同一份数据。
   async function statusPayload() {
     let napcat = '连不上'
+    let napcatReachable = false
     try {
       const info = await callApi('get_login_info', {})
       napcat = info?.nickname ? `在线：${info.nickname}（${info.user_id}）` : '在线'
+      napcatReachable = true
     } catch (error) {
       napcat = error instanceof Error ? error.message : String(error)
     }
+    // 「登录着」不等于「上线」：只有成功发出过消息（verifiedAt > 0）才算上线。
+    const online = napcatReachable && verifiedAt > 0
     return {
-      ok: napcat.startsWith('在线'),
+      ok: online,
+      online,
       napcat,
+      napcatReachable,
+      selfCheck: {
+        ok: selfCheck.ok,
+        at: selfCheck.at ? new Date(selfCheck.at).toISOString() : '',
+        error: selfCheck.error || '',
+      },
+      lastVerifiedAt: verifiedAt ? new Date(verifiedAt).toISOString() : '',
+      verifiedVia,
       sessionId: sessionId ?? '',
       ownerUin,
       allowed: [...allowed],
@@ -291,10 +343,28 @@ export function apply(ctx, config) {
     }
   }
 
+  function clockLabel(iso) {
+    if (!iso) return ''
+    const d = new Date(iso)
+    if (Number.isNaN(d.getTime())) return ''
+    return d.toLocaleTimeString('zh-CN', { hour12: false })
+  }
+
   function statusText(value) {
     const v = value || {}
+    const check = v.selfCheck || {}
+    let selfCheckLine = '等待自检（还没成功发出过消息，不算上线）'
+    if (v.napcatReachable === false) selfCheckLine = '未上线（NapCat 连不上）'
+    else if (v.online) {
+      selfCheckLine = `通过 · ${clockLabel(v.lastVerifiedAt)} 消息已发出${
+        v.verifiedVia === 'selfcheck' ? '（自检）' : ''
+      }`
+    } else if (check.ok === false) {
+      selfCheckLine = `未通过 · ${clockLabel(check.at)} ${check.error || '消息没发出去'}`
+    }
     return (
       `NapCat：${v.napcat}\n` +
+      `上线自检：${selfCheckLine}\n` +
       `绑定会话：${v.sessionId ? '…' + String(v.sessionId).slice(-8) : '（还没有）'}\n` +
       `最近发消息的号：${v.ownerUin || '（还没有）'}\n` +
       `白名单：${(v.allowed || []).join(', ') || '（空，谁都不能用）'}\n` +
@@ -418,34 +488,54 @@ export function apply(ctx, config) {
   // notices until a message goes unanswered, so poll and record the outage.
   let healthFails = 0
   let lastHealthyAt = Date.now()
-  ctx.effect(() => {
-    const timer = setInterval(async () => {
-      try {
-        await callApi('get_login_info', {}, 8000)
-        if (healthFails > 0) {
-          log.info?.(`bridge: napcat back online after ${healthFails} failed checks`)
-        }
-        healthFails = 0
-        lastHealthyAt = Date.now()
-      } catch (error) {
-        healthFails += 1
-        // First failure and then every 15 minutes, so the log stays readable.
-        if (healthFails === 1 || healthFails % 15 === 0) {
-          log.warn(
-            `bridge: napcat unreachable (${healthFails} consecutive): ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          )
-        }
-        if (healthFails === 1) {
-          const ctxLine = lastSend
-            ? `（最后一次成功发送：${new Date(lastSend.at).toLocaleTimeString('zh-CN')}，${lastSend.chars} 字 / ${lastSend.chunks} 段）`
-            : '（本次启动以来没有成功发送过）'
-          recordError('napcat.offline', new Error(`${error instanceof Error ? error.message : String(error)} ${ctxLine}`)).catch(() => {})
-        }
+
+  async function healthCheck() {
+    try {
+      await callApi('get_login_info', {}, 8000)
+      if (healthFails > 0) {
+        log.info?.(`bridge: napcat back online after ${healthFails} failed checks`)
       }
+      healthFails = 0
+      lastHealthyAt = Date.now()
+      // 登得进去不等于发得出去：上线要由一条真发出去的消息证明。
+      if (!verifiedAt) await runSelfCheck()
+    } catch (error) {
+      healthFails += 1
+      // 掉线就撤销「上线」判定，等重连后重新自检。
+      if (healthFails === 1) {
+        verifiedAt = 0
+        verifiedVia = ''
+        selfCheck = { ok: null, at: 0, error: '' }
+      }
+      // First failure and then every 15 minutes, so the log stays readable.
+      if (healthFails === 1 || healthFails % 15 === 0) {
+        log.warn(
+          `bridge: napcat unreachable (${healthFails} consecutive): ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        )
+      }
+      if (healthFails === 1) {
+        const ctxLine = lastSend
+          ? `（最后一次成功发送：${new Date(lastSend.at).toLocaleTimeString('zh-CN')}，${lastSend.chars} 字 / ${lastSend.chunks} 段）`
+          : '（本次启动以来没有成功发送过）'
+        recordError('napcat.offline', new Error(`${error instanceof Error ? error.message : String(error)} ${ctxLine}`)).catch(() => {})
+      }
+    }
+  }
+
+  ctx.effect(() => {
+    // 启动后尽快自检（他晚上回来打开 DSH 就会收到这条），之后每分钟查一次。
+    const first = setTimeout(() => {
+      healthCheck().catch(() => {})
+    }, 1500)
+    const timer = setInterval(() => {
+      healthCheck().catch(() => {})
     }, 60_000)
-    return () => clearInterval(timer)
+    return () => {
+      clearTimeout(first)
+      clearInterval(timer)
+    }
   }, 'qq.health')
 
   ctx.effect(() => {
@@ -455,6 +545,8 @@ export function apply(ctx, config) {
       .then((saved) => {
         if (typeof saved?.atDesk === 'boolean') atDesk = saved.atDesk
         if (saved?.busyMode === 'steer' || saved?.busyMode === 'queue') busyMode = saved.busyMode
+        // 自检需要主人 QQ 号；先恢复它，别等 ensureSession 那一串查询。
+        if (saved?.ownerUin) ownerUin = String(saved.ownerUin)
       })
       .catch(() => {})
     ensureSession()

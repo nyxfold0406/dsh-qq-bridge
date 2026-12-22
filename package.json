@@ -1,6 +1,6 @@
 {
   "name": "@nyxfold/dsh-qq-bridge",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "type": "module",
   "description": "QQ 桥：把 QQ 私聊接到 DeepSeek Harness 会话上（OneBot v11 / NapCat）。零 npm 依赖。",
   "exports": {

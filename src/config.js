@@ -46,6 +46,9 @@ export const DEFAULTS = {
   remoteHintEveryMs: 3_600_000,
   remoteHintText:
     '【这条走 QQ：他没法直接操作这台电脑。需要他本人点确认、看屏幕、审批的，先问他在不在电脑前，别替他按。】',
+  // 上线自检：启动或 NapCat 恢复连接后主动发给主人的第一条消息。只有它真的
+  // 发出去了（或之后任何一条回复发成功），qq_status 才显示已上线。
+  selfCheckText: 'QQ 桥自检：已上线，这条消息能正常发出。',
   group: {
     enabled: false,
     allowGroups: [],

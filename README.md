@@ -110,7 +110,19 @@ N 递增；旧的那个归档。总机是个干活的普通会话，不是特殊
 
 **你得到什么**：手机上发来的 Word / PDF / 表格，电脑上的会话能直接用文件工具打开。
 
-### 9. 形态：薄、零依赖、自带离线回归
+### 9. 上线自检：发出消息才算上线
+
+**问题**：`get_login_info` 通只说明 NapCat 登录着，不等于消息真发得出去；人不在电脑前时，
+桥「看着在线」却收不到消息最误事。
+
+**做法**：桥启动后约 1.5 秒、以及 NapCat 掉线重连后，主动往主人 QQ 发一条
+「QQ 桥自检：已上线，这条消息能正常发出。」（`selfCheckText` 可改）。只有这条（或任何一条回复）
+真的发出成功，`/状态` 和 `qq_status` 才显示「已上线」；心跳失败立刻撤销，恢复后重新自检；
+发送失败保持未上线并每分钟重试，日志和 `last-error.txt` 里都有记录。
+
+**你得到什么**：晚上回来打开 DSH，手机 QQ 收到那条自检消息，才算桥真的通了；不用靠猜。
+
+### 10. 形态：薄、零依赖、自带离线回归
 
 - 约 5 千行、19 个模块，`src/bridge.js` 约 480 行装配
 - 只用 Node 标准库，**零 npm 依赖**，不用装第三方运行时
@@ -243,6 +255,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-run-at-logon.ps1 `
 | `maxChars` | `600` | 单条上限，超了分段 |
 | `maxFileBytes` | `52428800` | 收到的 QQ 文件大小上限（50 MB） |
 | `fileTimeoutMs` | `30000` | 向 NapCat `get_file` 取文件路径的超时（毫秒） |
+| `selfCheckText` | `QQ 桥自检：已上线，这条消息能正常发出。` | 上线自检时主动发给主人 QQ 的那句话 |
 | `logLevel` | `info` | 同时写 `dataDir/bridge.log`（2MB 滚动） |
 | `group.*` | 关闭 | 群聊白名单、模型、人设、限流 |
 
@@ -261,6 +274,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-run-at-logon.ps1 `
 | 群里不回 | `group.allowGroups`、`requireMention`、`maxPerMinute` |
 | 日程/待办没反应 | 是否装了 `@nyxfold/dsh-qq-schedule`，`todoAppDir` 是否指对 |
 | 发的文件读不到 | `bridge.log` 里有没有 `QQ file received` / `file intake failed`；文件是否已过期（QQ 的临时文件会过期） |
+| `上线自检` 显示未通过/等待 | `bridge.log` 里搜「上线自检」；发送失败时 `last-error.txt` 有 `selfcheck`；NapCat 是否真的登录着 |
 
 排障文件：`state.json`、`bind.log`、`bridge.log`、`last-error.txt`。
 
@@ -270,7 +284,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-run-at-logon.ps1 `
 
 ```
 index.js            入口（只做装配）
-src/bridge.js       约 400 行装配 + 启动/健康检查
+src/bridge.js       装配 + 启动/健康检查/上线自检
 src/inbound.js      入站分发：群/白名单/收图/语音/控制词/扩展命令/投递
 src/session.js      接线、投递、列会话、开总机、挂断
 src/state.js        state.json、审计、绑定权限

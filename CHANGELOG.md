@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.2.0 — 2026-12-22
+
+### 新增
+
+- **上线自检：发出消息才算上线**。桥启动后约 1.5 秒、以及 NapCat 掉线重连后，主动往主人 QQ 发一条
+  `QQ 桥自检：已上线，这条消息能正常发出。`（可用 `selfCheckText` 改文案）。
+  - 只有 `send_private_msg` 成功返回才把状态标成「已上线」；`get_login_info` 通不算
+  - `qq_status` 和 QQ 里的 `/状态` 多了一行「上线自检」；返回结构新增 `online`、`napcatReachable`、
+    `selfCheck`、`lastVerifiedAt`、`verifiedVia`
+  - 心跳失败立刻撤销上线判定；NapCat 恢复后自动重新自检
+  - 自检失败会记日志和 `last-error.txt`，之后每分钟重试，直到发出成功
+  - 启动时先从 `state.json` 恢复 `ownerUin`，第一轮心跳（约 1.5 秒后）就开始自检，不必等第一条消息
+
 ## 2.1.0 — 2026-12-17
 
 ### 新增
