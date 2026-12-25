@@ -1,11 +1,12 @@
-// 会话：接线、投递、列会话、开总机、挂断。
+// 会话：接线、投递、列会话、挂断。
 //
 // 这一层不做 QQ 协议的事，只跟 DSH 的 sessionController 打交道。所有函数都
 // 以 sessionId 为参数或以 state 里的当前绑定为准，不自己缓存第二份。
 //
 // 「接线」的含义：state.sessionId 指向哪个会话，QQ 来的消息就投给哪个。
-// 空 = 没接线；投递前会先确认那个会话还活着（未被归档/删除），否则回落到总机。
-import { mkdir, readFile, readdir } from 'node:fs/promises'
+// 空 = 挂在程序总机（src/switchboard.js），不是会话；投递前会先确认那个会话
+// 还活着（未被归档/删除），否则解除绑定回落到总机。
+import { readFile, readdir } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -17,14 +18,12 @@ import { DEFAULTS } from './config.js'
  * @param {object} deps.cfg
  * @param {object} deps.log
  * @param {Function} deps.sendText
- * @param {object} deps.state      { sessionId, lilySessionId, ownerUin } 的 get/set
+ * @param {object} deps.state      { sessionId, ownerUin } 的 get/set
  * @param {Function} deps.recordError
  * @param {Function} deps.loadState
  * @param {Function} deps.saveState
  * @param {Function} deps.appendAudit
  * @param {Function} deps.setBinding
- * @param {Function} deps.lilyTitle
- * @param {Function} deps.nextLilyGeneration
  */
 export function createSession({
   ctx,
@@ -37,47 +36,55 @@ export function createSession({
   saveState,
   appendAudit,
   setBinding,
-  lilyTitle,
-  nextLilyGeneration,
 }) {
   // 「他在手机上」这句提示：每个绑定最多每小时说一次，别每条消息都烧 token。
   let remoteHintSession = ''
   let remoteHintAt = 0
+  // 是否已经从 state.json 读过绑定。总机态没有 sessionId，不能每次调用都
+  // 重新读盘，否则挂断后又被旧绑定捡回去。
+  let bindingLoaded = false
 
   async function ensureSession() {
     if (state.sessionId) return state.sessionId
-    const saved = await loadState()
-    if (saved.ownerUin) state.ownerUin = String(saved.ownerUin)
-    if (saved.lilySessionId) state.lilySessionId = String(saved.lilySessionId)
-
-    // Try the stored binding first, then the switchboard. A session id from a
-    // previous DSH process no longer exists, so falling back keeps the bridge
-    // answering instead of erroring on every message.
-    const ordered = [saved.sessionId, saved.lilySessionId]
-      .map((v) => (v ? String(v) : ''))
-      .filter((v, i, arr) => v && arr.indexOf(v) === i)
-    for (const candidate of ordered) {
-      try {
-        if (await sessionExists(candidate)) {
-          state.sessionId = candidate
-          if (candidate !== String(saved.sessionId || '')) {
-            log.warn(`bridge: stored binding ${String(saved.sessionId || '').slice(-8)} is gone; using ${candidate.slice(-8)}`)
-            await saveState({ sessionId: candidate })
-            await appendAudit({
-              at: new Date().toISOString(),
-              from: String(saved.sessionId || '').slice(-8) || '(none)',
-              to: candidate.slice(-8),
-              source: 'auto:binding-missing',
-              actor: 'plugin',
-            })
-          }
-          return state.sessionId
-        }
-      } catch {
-        /* try the next candidate */
-      }
+    if (bindingLoaded) return ''
+    let saved = {}
+    try {
+      saved = await loadState()
+    } catch {
+      return ''
     }
-    throw new Error('还没有接线：在会话里 /qq bind，或者新建一个总机')
+    if (saved.ownerUin) state.ownerUin = String(saved.ownerUin)
+    bindingLoaded = true
+    const candidate = saved.sessionId ? String(saved.sessionId) : ''
+    const legacySwitchboard = saved.lilySessionId ? String(saved.lilySessionId) : ''
+
+    // 旧版本把 Lily 总机也存成绑定会话。现在总机是桥里的程序，不再绑定到
+    // 任何 controlV0.N 会话；遇到旧总机就迁移成「未接会话」。
+    if (!candidate || (legacySwitchboard && candidate === legacySwitchboard)) {
+      if (candidate) {
+        log.info?.('bridge: legacy switchboard binding migrated to the programmatic switchboard')
+        await saveState({ sessionId: '' })
+      }
+      return ''
+    }
+    try {
+      if (await sessionExists(candidate)) {
+        state.sessionId = candidate
+        return candidate
+      }
+    } catch {
+      /* treated as unusable below */
+    }
+    log.warn(`bridge: stored binding ${candidate.slice(-8)} is gone; falling back to switchboard`)
+    await saveState({ sessionId: '' })
+    await appendAudit({
+      at: new Date().toISOString(),
+      from: candidate.slice(-8),
+      to: '(switchboard)',
+      source: 'auto:binding-missing',
+      actor: 'plugin',
+    })
+    return ''
   }
 
   /** Whether the target session currently has a turn in flight. */
@@ -95,29 +102,32 @@ export function createSession({
   }
 
   async function promptSession(text, options = {}) {
-    // 桥可能被实例化多份：收消息那份内存里的绑定可能已经过时（内存里还认旧会话，
-    // 却看不到 qq_bind_session 改过的 state.json）。投递前一律以记事本为准。
-    const persisted = await loadState()
-    const onDisk = persisted && persisted.sessionId ? String(persisted.sessionId) : ''
-    if (onDisk && onDisk !== String(state.sessionId || '')) {
-      state.sessionId = onDisk
-      log.info?.(`bridge: adopted persisted binding ${state.sessionId}`)
-    }
     let sid = await ensureSession()
+    // 绑定可能被 /qq bind、qq_bind_session 或 /qq off 改过：投递前以 state.json 为准。
+    try {
+      const persisted = await loadState()
+      const onDisk = persisted && persisted.sessionId ? String(persisted.sessionId) : ''
+      if (onDisk !== String(state.sessionId || '')) {
+        state.sessionId = onDisk || undefined
+        sid = onDisk
+        log.info?.(`bridge: adopted persisted binding ${onDisk || '(switchboard)'}`)
+      }
+    } catch {
+      /* keep the in-memory binding if state.json cannot be read */
+    }
+    if (!sid) return { delivered: false, unbound: true }
     // The bound session may have been archived or deleted since the last
     // message. Delivering there would end the turn as `blocked` with no reply,
-    // so hand the chat back to the switchboard instead.
+    // so hand the chat back to the programmatic switchboard instead.
     if (!(await sessionUsable(sid))) {
-      const fellBack = await rebindToSwitchboard(sid, 'auto:binding-unusable')
-      if (fellBack) {
-        sid = fellBack
-        if (options.quiet !== true) {
-          sendText(
-            state.ownerUin,
-            '原来接的那个会话不在了（被删或归档），已经转回总控。',
-          ).catch(() => {})
-        }
+      await hangupToSwitchboard('auto:binding-unusable')
+      if (options.quiet !== true) {
+        sendText(
+          state.ownerUin,
+          '原来接的那个会话不在了（被删或归档），已经转回总机。',
+        ).catch(() => {})
       }
+      return { delivered: false, unbound: true }
     }
     const busy = await isSessionBusy(sid)
     // Hangup-style instructions jump the queue: waiting behind a long turn
@@ -179,6 +189,7 @@ export function createSession({
       await recordError('session.prompt', error)
       throw error
     }
+    return { delivered: true }
   }
 
   /** One canonical, phone-friendly session list shared by the QQ tools. */
@@ -298,78 +309,6 @@ export function createSession({
     }
   }
 
-  /** Open the next switchboard generation when the current one is gone. */
-
-  /**
-   * 总机的目录不一定存在（新装的人没有 Switchboard 这个文件夹）。
-   * 不存在就建出来——否则 DSH 会拿着一个不存在的 cwd 去开会话，
-   * 工作区解析失败，最后开出来的是一个没有 AGENTS.md 的裸会话。
-   */
-  async function ensureSwitchboardDir(dir) {
-    try {
-      await mkdir(dir, { recursive: true })
-      return dir
-    } catch (error) {
-      log.warn(`bridge: 建总机目录失败（${dir}）：${error instanceof Error ? error.message : String(error)}`)
-      return dir
-    }
-  }
-
-  async function openFreshSwitchboard() {
-    const gen = await nextLilyGeneration()
-    const lilyCwd = `${cfg.workspacesRoot || DEFAULTS.workspacesRoot}\\${cfg.switchboardDir || DEFAULTS.switchboardDir}`
-    await ensureSwitchboardDir(lilyCwd)
-    const workspaceId = await ensureWorkspaceId(lilyCwd)
-    log.info?.(`bridge: switchboard cwd=${lilyCwd} workspaceId=${workspaceId || "（未解析，将用 cwd）"}`)
-    const created = await ctx.sessionController.create(
-      workspaceId ? { workspaceId } : { cwd: lilyCwd },
-    )
-    const fresh = String(created.sessionId)
-    try {
-      await ctx.sessionController.rename({ sessionId: fresh, title: lilyTitle(gen) })
-    } catch {
-      /* cosmetic */
-    }
-    state.lilySessionId = fresh
-    state.sessionId = fresh
-    await saveState({ lilyGeneration: gen, lilySessionId: fresh, sessionId: fresh })
-    log.warn?.(`bridge: opened ${lilyTitle(gen)} as the new switchboard`)
-    return fresh
-  }
-
-  /**
-   * Move the binding back to the switchboard when the bound session can no
-   * longer answer (deleted or archived), instead of posting into a black hole.
-   * @returns the session id now bound, or '' when no switchboard could be found.
-   */
-  async function rebindToSwitchboard(fromId, source) {
-    try {
-      const saved = await loadState()
-      let lily = String(state.lilySessionId || saved.lilySessionId || '')
-      if (lily && !(await sessionUsable(lily))) lily = ''
-      if (!lily) lily = await openFreshSwitchboard()
-      if (!lily) return ''
-      state.sessionId = lily
-      await saveState({ sessionId: lily })
-      await appendAudit({
-        at: new Date().toISOString(),
-        from: String(fromId || '').slice(-8) || '(none)',
-        to: lily.slice(-8),
-        source,
-        actor: 'plugin',
-      })
-      log.warn?.(
-        `bridge: bound session ${String(fromId || '').slice(-8)} cannot take turns; rebound to switchboard ${lily.slice(-8)}`,
-      )
-      return lily
-    } catch (error) {
-      log.warn?.(
-        `bridge: switchboard fallback failed: ${error instanceof Error ? error.message : String(error)}`,
-      )
-      return ''
-    }
-  }
-
   /** Agent workspaces on this machine, ordered so a number stays stable per call. */
   async function listWorkspaces() {
     const root = cfg.workspacesRoot || DEFAULTS.workspacesRoot
@@ -405,84 +344,15 @@ export function createSession({
 
 
   /**
-   * 清理历代总机：除了当前绑定/当前总机，其余 controlV0.N 一律归档。
-   * 只归档不删除，DSH 里还能翻出来。启动时跑一次，之后每 6 小时一次。
-   */
-  async function sweepOldSwitchboards({ keepExtra = 0 } = {}) {
-    const registry = ctx.get('workspaceRegistry')
-    if (!registry?.archiveSession) return { archived: 0, reason: 'no-registry' }
-    let listed
-    try {
-      listed = await ctx.sessionController.list({}, new AbortController().signal)
-    } catch {
-      return { archived: 0, reason: 'list-failed' }
-    }
-    const all = Array.isArray(listed?.items) ? listed.items : []
-    const keep = new Set(
-      [String(state.lilySessionId || ''), String(state.sessionId || '')].filter(Boolean),
-    )
-    const old = all
-      .filter((s) => /^controlV0\.[0-9]+$/i.test(String(s?.projections?.values?.title || '')))
-      .filter((s) => !keep.has(String(s.sessionId)))
-      .sort((a, b) => Number(b?.updatedAt || 0) - Number(a?.updatedAt || 0))
-      .slice(Math.max(0, Number(keepExtra) || 0))
-    let archived = 0
-    for (const s of old) {
-      try {
-        await registry.archiveSession(String(s.sessionId))
-        archived += 1
-      } catch {
-        /* 单个失败不影响其它 */
-      }
-    }
-    if (archived > 0) log.info?.(`bridge: 归档了 ${archived} 个旧总机`)
-    return { archived }
-  }
-
-  /**
-   * Hang up and open a fresh switchboard. Shared by the qq_hangup tool and the
-   * keyword path in handleEvent, so "挂了" works no matter who is on the line.
+   * Hang up: unbind the current session and return to the programmatic
+   * switchboard. Shared by the qq_hangup tool and the "挂了" keyword path.
+   * Returns '' — the switchboard is not a session anymore.
    */
   async function hangupToSwitchboard(source) {
-    const saved = await loadState()
-    const oldLily = state.lilySessionId || String(saved.lilySessionId || '')
-    const lilyCwd = `${cfg.workspacesRoot || DEFAULTS.workspacesRoot}\\${cfg.switchboardDir || DEFAULTS.switchboardDir}`
-    await ensureSwitchboardDir(lilyCwd)
-    try {
-      const workspaceId = await ensureWorkspaceId(lilyCwd)
-    log.info?.(`bridge: switchboard cwd=${lilyCwd} workspaceId=${workspaceId || "（未解析，将用 cwd）"}`)
-      const created = await ctx.sessionController.create(
-        workspaceId ? { workspaceId } : { cwd: lilyCwd },
-      )
-      const fresh = String(created.sessionId)
-      const gen = await nextLilyGeneration()
-      try {
-        await ctx.sessionController.rename({ sessionId: fresh, title: lilyTitle(gen) })
-      } catch {
-        /* cosmetic */
-      }
-      await saveState({ lilyGeneration: gen })
-      state.lilySessionId = fresh
-      await saveState({ lilySessionId: fresh })
-      await setBinding(fresh, source, 'plugin')
-      if (oldLily && oldLily !== fresh) {
-        const registry = ctx.get('workspaceRegistry')
-        try {
-          await registry?.archiveSession(oldLily)
-        } catch {
-          /* archiving the old switchboard is best-effort */
-        }
-      }
-      return fresh
-    } catch (error) {
-      await recordError('hangup.create', error)
-      // Fall back to the existing switchboard rather than leaving QQ unbound.
-      if (oldLily) {
-        await setBinding(oldLily, `${source}(fallback)`, 'plugin')
-        return oldLily
-      }
-      throw error
-    }
+    if (!state.sessionId) return ''
+    await setBinding('', source, 'plugin')
+    log.info?.('bridge: hung up from chat, now at the switchboard')
+    return ''
   }
   return {
     ensureSession,
@@ -492,11 +362,8 @@ export function createSession({
     archivedSessionIds,
     sessionUsable,
     sessionExists,
-    openFreshSwitchboard,
-    rebindToSwitchboard,
     listWorkspaces,
     ensureWorkspaceId,
     hangupToSwitchboard,
-    sweepOldSwitchboards,
   }
 }

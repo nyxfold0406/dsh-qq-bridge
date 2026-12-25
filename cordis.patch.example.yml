@@ -24,8 +24,6 @@
         dataDir: 'C:\Users\you\.dsh\qq'
         # qq_workspaces / qq_call_workspace 扫描的根目录
         # workspacesRoot: 'C:\Users\you\AGENTS'
-        # Lily 总机的工作目录名（放在 workspacesRoot 下）
-        # switchboardDir: 'Switchboard'
 
         # ── 语音转文字（可选）───────────────────────────────────────────
         # pythonPath: 'python'          # 装了 faster-whisper 的解释器

@@ -12,6 +12,35 @@
 import http from 'node:http'
 import path from 'node:path'
 
+/** `/指令` 的正文：QQ 私聊里能用的桥指令。只列桥自己认识的，不列模型的工具。 */
+export const QQ_BRIDGE_COMMANDS = [
+  'QQ 桥指令（在 QQ 私聊里发）',
+  '',
+  '【总机时】',
+  '在吗 — 看工作区和会话名单',
+  '新 N — 在工作区 N 新开对话',
+  '接 N — 接第 N 个旧会话',
+  '挂了 — 挂断，回到总机',
+  '',
+  '【查询】',
+  '/状态 — 桥的体检',
+  '/任务 — 各会话现在在干嘛',
+  '/会话 — 可接的会话列表',
+  '/指令 — 这份清单',
+  '',
+  '【设置】',
+  '/插队 /排队 — 忙时新消息是打断当前轮还是排队',
+  '/模型 — 看模型列表，/模型 N 切换，/模型 恢复',
+  '/多条开始 … /多条结束 — 攒几条一起发（/多条 看进度，/多条取消 丢弃）',
+  '收图 → 发图 → 收完了 — 批量收表情',
+  '/导入表情 — 把收来的表情入库',
+  '',
+  '【其它】',
+  '我在电脑前了 / 我出门了 — 更正我在不在电脑前',
+  '/群回复 开|关、/群模型 N — 群聊设置',
+  '/日程 /待办 — 需另装 @nyxfold/dsh-qq-schedule',
+].join('\n')
+
 /**
  * @param {object} deps 见 src/bridge.js 的调用处
  */
@@ -33,7 +62,9 @@ export function createInbound(deps) {
     groupModelCommandReply,
     groupCfg,
     promptSession,
+    ensureSession,
     hangupToSwitchboard,
+    handleSwitchboard,
     imagePart,
     receiveFile,
     saveImageToInbox,
@@ -43,6 +74,7 @@ export function createInbound(deps) {
     modelCommandReply,
     prompts,
     expectReply,
+    cancelExpectReply,
     statusPayload,
     statusText,
     sessionRows,
@@ -138,9 +170,21 @@ export function createInbound(deps) {
       return
     }
     try {
+      const payload = body || '（这条只发了图）'
+      if (!state.sessionId) {
+        // 总机态：攒着的内容照常交给程序总机（多半是「接 N」「新 N」）。
+        await handleSwitchboard(payload, uin)
+        return
+      }
       // 只有从 QQ 发起的回合才把回答镜像回 QQ（见 src/replies.js）。
       if (typeof expectReply === 'function') expectReply()
-      await promptSession(body || '（这条只发了图）', { parts: batch.parts })
+      const result = await promptSession(payload, { parts: batch.parts })
+      if (result && result.unbound) {
+        // 绑定的会话刚好没了：promptSession 已经清掉绑定并说明，这条改投总机。
+        if (typeof cancelExpectReply === 'function') cancelExpectReply()
+        await handleSwitchboard(payload, uin)
+        return
+      }
       const imgs = batch.parts.length ? `、${batch.parts.length} 张图` : ''
       await sendText(
         uin,
@@ -380,6 +424,17 @@ export function createInbound(deps) {
       prompts.settleQuestion(text)
       return
     }
+    // /指令：命令清单，桥自己答，不唤醒会话、也不进总机菜单。
+    const helpCommand = /^[/／](指令|命令|命令清单|帮助|help|commands?|\?)$/i.exec(text.trim())
+    if (helpCommand) {
+      try {
+        await sendText(uin, QQ_BRIDGE_COMMANDS)
+      } catch (error) {
+        await recordError('help.command', error)
+        sendText(uin, '指令清单没发出去，等下再试。').catch(() => {})
+      }
+      return
+    }
     // /会话：列可接的会话（已归档的不算，编号和 qq_list_sessions / 「接 N」一致）。
     const sessionsCommand = /^[/／]?(会话|会话列表|sessions?)$/i.exec(text.trim())
     if (sessionsCommand) {
@@ -603,9 +658,11 @@ export function createInbound(deps) {
       try {
         state.atDesk = true
         saveState?.({ atDesk: true }).catch(() => {})
-        await promptSession('（更正）我现在就在电脑前，可以直接让我点确认、看屏幕、审批。', {
-          remoteHint: false,
-        })
+        if (state.sessionId) {
+          await promptSession('（更正）我现在就在电脑前，可以直接让我点确认、看屏幕、审批。', {
+            remoteHint: false,
+          })
+        }
         sendText(uin, '好，当你已经在电脑前了。').catch(() => {})
       } catch (error) {
         await recordError('presence.at-desk', error)
@@ -627,10 +684,11 @@ export function createInbound(deps) {
     // waiting on that session's model or its rebind permission.
     const HANGUP_RE = /^(挂断|挂了|拜拜|再见|没事了|先这样|就这样|收工|下了|结束|退下|不聊了)[。.!！?？\s]*$/
     if (HANGUP_RE.test(text.trim())) {
+      const wasBound = Boolean(state.sessionId)
       try {
-        const fresh = await hangupToSwitchboard('qq-message:hangup')
-        sendText(uin, '挂了，回到总机。').catch(() => {})
-        log.info?.(`bridge: hung up from chat, switchboard now ${fresh.slice(-8)}`)
+        await hangupToSwitchboard('qq-message:hangup')
+        sendText(uin, wasBound ? '挂了，回到总机。' : '现在就在总机，没接会话。').catch(() => {})
+        if (wasBound) log.info?.('bridge: hung up from chat, back at the switchboard')
       } catch (error) {
         sendText(uin, '挂断没成功，再试一次？').catch(() => {})
         await recordError('hangup.keyword', error)
@@ -664,13 +722,31 @@ export function createInbound(deps) {
       }
       if (payload.handled) return
     }
+    // 总机（程序）：没接会话时不走模型，直接由 switchboard 报号/新开/接旧。
+    let boundSid = state.sessionId
+    if (!boundSid) {
+      try {
+        boundSid = await ensureSession()
+      } catch {
+        boundSid = ''
+      }
+    }
+    if (!boundSid) {
+      await handleSwitchboard(text, uin)
+      return
+    }
     try {
       const steer = /^(挂断|挂了|拜拜|再见|没事了|先这样|就这样|收工|下了|结束|退下|不聊了)/.test(
         text.trim(),
       )
       // 只有从 QQ 发起的回合才把回答镜像回 QQ（见 src/replies.js）。
       if (typeof expectReply === 'function') expectReply()
-      await promptSession(text, { steer, parts: imageParts })
+      const result = await promptSession(text, { steer, parts: imageParts })
+      if (result && result.unbound) {
+        // 绑定的会话在投递前刚好没了：promptSession 已经清掉绑定并说明，这条改投总机。
+        if (typeof cancelExpectReply === 'function') cancelExpectReply()
+        await handleSwitchboard(text, uin)
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       await recordError('session.prompt', error)

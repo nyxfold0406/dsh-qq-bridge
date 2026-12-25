@@ -121,8 +121,8 @@ export function createModelPicker({ ctx, log, groupCfg, DEFAULTS, getJson, sendT
     const used = Math.round(ratio * 100)
     const message =
       ratio >= 1
-        ? `上下文超了（上次请求 ${delta} / 窗口 ${window}）。发「挂了」开个新总机，再 /模型 切回本地模型。`
-        : `上下文用到 ${used}%（${delta} / ${window}），再说几句就满了。快满时发「挂了」开个新总机。`
+        ? `上下文超了（上次请求 ${delta} / 窗口 ${window}）。发「挂了」回总机，再发「新 N」开个新会话，然后 /模型 切回本地模型。`
+        : `上下文用到 ${used}%（${delta} / ${window}），再说几句就满了。快满时发「挂了」回总机，再用「新 N」开个新会话。`
     sendText(getOwnerUin(), message).catch(() => {})
     log.info?.(`bridge: context watch ${used}% (${delta}/${window}) on ${String(sid).slice(-8)}`)
   }
@@ -148,6 +148,7 @@ export function createModelPicker({ ctx, log, groupCfg, DEFAULTS, getJson, sendT
     const { catalog, flat } = await loadModelCatalog()
     if (flat.length === 0) return '模型目录是空的，provider 可能都没起来。'
     const sid = await ensureSession()
+    if (!sid) return '现在在总机，还没接任何会话。/模型 要接通一个会话之后再用：先发「接 N」或「新 N」。'
     const current = await currentModelSelection(sid)
     const currentKey = current ? `${current.provider}/${current.model}` : ''
     const arg = String(argument || '').trim()
@@ -184,7 +185,7 @@ export function createModelPicker({ ctx, log, groupCfg, DEFAULTS, getJson, sendT
     // hits "exceeds context size" on the next message.
     const isLocal = !/deepseek/i.test(target.provider) && !/deepseek/i.test(target.model)
     if (isLocal) {
-      return `已切到 ${target.label}。\n注意：本地模型窗口小，这个会话历史一长就会报超出上下文。先发「挂了」开一个新总机，再切本地模型，能聊得久一些。`
+      return `已切到 ${target.label}。\n注意：本地模型窗口小，这个会话历史一长就会报超出上下文。可以先发「挂了」回总机，再用「新 N」开个新会话，然后切本地模型，能聊得久一些。`
     }
     return `已切到 ${target.label}。`
   }

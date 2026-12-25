@@ -3,7 +3,7 @@
 // 绑定是整套东西的根：QQ 的消息进哪个会话、哪个会话能发消息出去，都看它。
 // 所以写入口只有 setBinding 一个，每次写都落 state.json + bind.log。
 //
-// 可变状态不归这里：sessionId / lilySessionId / ownerUin 由桥持有，通过
+// 可变状态不归这里：sessionId / ownerUin 由桥持有，通过
 // accessors（get/set）进出，避免同一份状态被两个模块各记一份。
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -16,24 +16,16 @@ import path from 'node:path'
  * @param {Function} deps.sendText
  * @param {string} deps.stateFile
  * @param {object} deps.DEFAULTS
- * @param {object} deps.state      { sessionId, lilySessionId, ownerUin } 的 get/set 访问器
+ * @param {object} deps.state      { sessionId, ownerUin } 的 get/set 访问器
  * @param {Function} deps.recordError
- * @param {Function} deps.archivedSessionIds
- * @param {Function} deps.sessionRows
- * @param {Function} deps.ensureWorkspaceId
  */
 export function createStateStore({
-  ctx,
   cfg,
   log,
   sendText,
   stateFile,
-  DEFAULTS,
   state,
   recordError,
-  archivedSessionIds,
-  sessionRows,
-  ensureWorkspaceId,
 }) {
   // ---------------------------------------------------------------- state ---
 
@@ -88,23 +80,21 @@ export function createStateStore({
     await appendAudit({
       at: new Date().toISOString(),
       from: previous.slice(-8) || '(none)',
-      to: state.sessionId ? state.sessionId.slice(-8) : '(none)',
+      to: state.sessionId ? state.sessionId.slice(-8) : '(switchboard)',
       source,
       actor: actorId ? String(actorId) : '(unknown)',
     })
-    const label = state.sessionId ? `…${state.sessionId.slice(-8)}` : '（未接通）'
+    const label = state.sessionId ? `…${state.sessionId.slice(-8)}` : '总机'
     sendText(state.ownerUin, `已切换到 ${label}（来源：${source}）`).catch(() => {})
     return state.sessionId
   }
 
-  /** Only the switchboard (Lily) may move the binding from an agent tool. */
+  /** Only the session currently holding the line may move the binding from a tool. */
   function mayRebind(exec) {
     const actor = String(exec?.agent?.id || '')
     if (!actor) return false
-    // The switchboard always may.
-    if (actor === String(state.lilySessionId || '')) return true
-    // Whoever currently holds the call may hang itself up; without this a
-    // forwarded session could never hand the phone back.
+    // Whoever currently holds the call may switch or hang up; without this a
+    // bound session could never hand the phone back.
     return Boolean(state.sessionId) && actor === String(state.sessionId)
   }
 
@@ -134,75 +124,10 @@ export function createStateStore({
   }
 
   const EMIT_DENIED =
-    '这个会话没有接通 QQ，不能往外发东西。要发消息或文件，先把它接到 QQ 上（Lily 那边说「接 N」）。'
-
-  /** Lily is replaced on every hangup, so she gets generational numbering. */
-  function lilyTitle(generation) {
-    return `controlV0.${generation}`
-  }
-
-  /** Keep the live switchboard's display name in sync with its generation. */
-  async function ensureLilyTitle() {
-    const saved = await loadState()
-    const lily = state.lilySessionId || String(saved.lilySessionId || '')
-    if (!lily) return
-
-    // Someone archived the switchboard (sidebar cleanup, another agent). The
-    // binding would then point at a dead session, so open the next one here.
-    const archived = await archivedSessionIds()
-    if (archived.has(String(lily))) {
-      try {
-        const gen = await nextLilyGeneration()
-        const lilyCwd = `${cfg.workspacesRoot || DEFAULTS.workspacesRoot}\\${cfg.switchboardDir || DEFAULTS.switchboardDir}`
-        const workspaceId = await ensureWorkspaceId(lilyCwd)
-        const created = await ctx.sessionController.create(
-          workspaceId ? { workspaceId } : { cwd: lilyCwd },
-        )
-        const fresh = String(created.sessionId)
-        try {
-          await ctx.sessionController.rename({ sessionId: fresh, title: lilyTitle(gen) })
-        } catch {
-          /* cosmetic */
-        }
-        state.lilySessionId = fresh
-        state.sessionId = fresh
-        await saveState({ lilyGeneration: gen, lilySessionId: fresh, sessionId: fresh })
-        await appendAudit({
-          at: new Date().toISOString(),
-          from: String(lily).slice(-8),
-          to: fresh.slice(-8),
-          source: 'auto:switchboard-archived',
-          actor: 'plugin',
-        })
-        log.warn?.(`bridge: switchboard was archived; opened ${lilyTitle(gen)}`)
-      } catch (error) {
-        log.warn?.(
-          `bridge: failed to reopen switchboard: ${error instanceof Error ? error.message : String(error)}`,
-        )
-      }
-      return
-    }
-
-    const want = lilyTitle(Number(saved.lilyGeneration) || 1)
-    try {
-      const { rows } = await sessionRows(false)
-      const row = rows.find((r) => r.sessionId === String(lily))
-      if (row && row.title !== want) {
-        await ctx.sessionController.rename({ sessionId: lily, title: want })
-        log.info?.(`bridge: switchboard renamed to ${want}`)
-      }
-    } catch {
-      /* renaming is cosmetic */
-    }
-  }
-
-  async function nextLilyGeneration() {
-    const saved = await loadState()
-    return (Number(saved.lilyGeneration) || 0) + 1
-  }
+    '这个会话没有接通 QQ，不能往外发东西。要发消息或文件，先把它接到 QQ 上（在 QQ 总机里发「接 N」）。'
 
   const REBIND_DENIED =
-    '这个会话无权改 QQ 绑定。只有 Lily 总机可以——在 QQ 上对 Lily 说「接 N」或「新 N」，或者在这里敲 /qq bind。'
+    '这个会话无权改 QQ 绑定。只有当前接通的会话可以切换；在 QQ 总机里直接发「接 N」或「新 N」，或者在这里敲 /qq bind。'
 
   // ------------------------------- media（src/media.js，在 groupCfg 之后创建）---
   return {
@@ -214,8 +139,5 @@ export function createStateStore({
     mayEmit,
     EMIT_DENIED,
     REBIND_DENIED,
-    lilyTitle,
-    ensureLilyTitle,
-    nextLilyGeneration,
   }
 }

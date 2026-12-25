@@ -15,6 +15,11 @@ export function createReplies({ ctx, log, sendText, getSessionId, getOwnerUin, w
     expectedAt = Date.now()
   }
 
+  /** A QQ message never reached a session (e.g. it went to the switchboard): no reply is coming. */
+  function cancelExpect() {
+    expectedAt = 0
+  }
+
   /** 这一轮是不是 QQ 发起的（答完会回传 QQ）。 */
   function expecting() {
     return expectedAt > 0 && Date.now() - expectedAt < 30 * 60 * 1000
@@ -81,5 +86,5 @@ export function createReplies({ ctx, log, sendText, getSessionId, getOwnerUin, w
     sentByTurn.clear()
   }
 
-  return { clear, expectReply, expecting }
+  return { clear, expectReply, cancelExpect, expecting }
 }

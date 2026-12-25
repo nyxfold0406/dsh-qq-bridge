@@ -5,7 +5,7 @@
 // src/bridge.js 里的函数，再把结果渲染成一段手机能读的字。
 //
 // 共享状态不在这里：当前绑定、主人号、最近发送都由桥持有，通过
-// getSessionId / getOwnerUin / setLilySessionId 这几个函数进出。
+// getSessionId / getOwnerUin 这几个函数进出。
 
 /**
  * @param {object} deps 见文件末尾的调用处（src/bridge.js）
@@ -74,7 +74,6 @@ export function createTools(deps) {
     sessionRows,
     getOwnerUin,
     getSessionId,
-    setLilySessionId,
     isListening,
     mayEmit,
     EMIT_DENIED,
@@ -85,9 +84,6 @@ export function createTools(deps) {
     setBinding,
     sessionExists,
     hangupToSwitchboard,
-    nextLilyGeneration,
-    lilyTitle,
-    saveState,
     recordError,
     DEFAULTS,
     markSelfSent,
@@ -438,16 +434,12 @@ export function createTools(deps) {
                 workspaceId ? { workspaceId } : { cwd: targetCwd },
               )
               const fresh = String(created.sessionId)
-              const gen = await nextLilyGeneration()
               try {
-                await ctx.sessionController.rename({ sessionId: fresh, title: lilyTitle(gen) })
+                await ctx.sessionController.rename({ sessionId: fresh, title: 'QQ 新会话' })
               } catch {
                 /* cosmetic */
               }
-              await saveState({ lilyGeneration: gen })
-              setLilySessionId(fresh)
-              await setBinding(fresh, `tool:qq_bind_session(${lilyTitle(gen)})`, exec?.agent?.id)
-              await saveState({ lilySessionId })
+              await setBinding(fresh, 'tool:qq_bind_session(new)', exec?.agent?.id)
               return { ok: true, sessionId: fresh }
             } catch (error) {
               await recordError('session.create', error)
@@ -455,7 +447,7 @@ export function createTools(deps) {
             }
           }
 
-          // A bare number means "the Nth row of the list Lily just read out".
+          // A bare number means "the Nth row of /会话 / qq_list_sessions".
           const { rows } = await sessionRows(false)
           let target
           if (/^\d+$/.test(want)) {
@@ -486,8 +478,8 @@ export function createTools(deps) {
       reg({
         name: 'qq_hangup',
         description:
-          'Hang up the forwarded call: drop the current binding and route QQ messages back to Lily, the switchboard. ' +
-          'Use this when the user says 挂断 / 挂了 / hang up. 用户说挂断时调用，回到 Lily 总机。',
+          'Hang up the forwarded call: unbind this session so later QQ messages go back to the programmatic switchboard. ' +
+          'Use this when the user says 挂断 / 挂了 / hang up. 用户说挂断时调用，回到总机。',
         parameters: { type: 'object', properties: {}, additionalProperties: false },
         output: {
           schema: {
@@ -497,7 +489,7 @@ export function createTools(deps) {
           },
           render(_args, value) {
             if (!value?.ok) return text(`没挂断：${value?.error || '未知错误'}`)
-            return text(`已挂断，QQ 消息回到 Lily 总机（${value.sessionId}）。`)
+            return text('已挂断，QQ 消息回到总机。')
           },
         },
         timeoutMs: 15_000,

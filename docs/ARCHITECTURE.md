@@ -32,18 +32,19 @@ QQ 手机  ⇄  NapCat(Win)  :3000
 | 文件 | 职责 | 拥有什么状态 |
 |---|---|---|
 | `index.js` | 入口装配，`name` / `inject` / `apply` | 无 |
-| `src/bridge.js` | 装配 + 启动/健康检查（只剩 约 390 行接线代码） | `sessionId`、`lilySessionId`、`ownerUin`、`lastSend` |
+| `src/bridge.js` | 装配 + 启动/健康检查/上线自检（约 550 行接线代码） | `sessionId`、`ownerUin`、`lastSend`、`selfCheck`、`verifiedAt` |
 | `src/inbound.js` | 入站分发：群/白名单/收图/语音/控制词/投递 | `server`、`stickerBatch`、`inboundChain` |
-| `src/state.js` | state.json 读写、审计、绑定变更与发送权限判定 | 无（通过访问器读写桥里的三个绑定变量） |
-| `src/session.js` | 接线、投递、列会话、开/回退总机、挂断 | `remoteHintSession`、`remoteHintAt`（「他在手机上」提示的节流） |
+| `src/state.js` | state.json 读写、审计、绑定变更与发送权限判定 | 无（通过访问器读写桥里的绑定变量） |
+| `src/switchboard.js` | 程序总机：报 A/B 名单、解析新 N/接 N、只发数字时反问 | 无（每次现读工作区与会话列表） |
+| `src/session.js` | 接线、投递、列会话、挂断（清绑定回总机） | `remoteHintSession`、`remoteHintAt`（「他在手机上」提示的节流） |
 | `src/group.js` | 群聊：限流、摘要、记忆、表情库、群里改模型 | `groupHistory`、`groupStamps`、`groupMemory`、`groupExchange`、`groupSettings`、`groupModelOverride` |
 | `src/activity.js` | 会话活动快照（谁在跑、后台任务、待办） | `report`（每会话一条，事件里写，被问时才读） |
 | `src/prompts.js` | 审批 / 提问的转发与回填 | `pending.approval`、`pending.question` |
-| `src/replies.js` | 一轮文本攒好再发回 QQ | `replyByTurn` |
+| `src/replies.js` | 逐段把 assistant 文本发回 QQ | `sentByTurn`、`expectedAt` |
 | `src/model.js` | `/模型` 切换、本地模型窗口预警 | `contextWatch`、`localModelsCache` |
 | `src/command.js` | `/qq` 命令 | 无 |
-| `src/tools.js` | 九个 `qq_*` 工具的注册、参数、渲染 | 无（读桥的状态用 getter） |
-| `src/media.js` | 表情入库、聊天记录展开、语音转写、图片 → content part | 无（纯函数 + I/O） |
+| `src/tools.js` | 八个 `qq_*` 工具的注册、参数、渲染 | 无（读桥的状态用 getter） |
+| `src/media.js` | 表情入库、聊天记录展开、语音转写、图片 → content part、QQ 文件落盘 | 无（纯函数 + I/O） |
 | `src/napcat.js` | 出站 API：发字 / 发文件 / 发图 / 截屏 | 无 |
 | `src/log.js` | 分级日志：转发 `ctx.logger` + 落 `bridge.log` | 无（写盘队列） |
 | `src/config.js` | `DEFAULTS` + 深合并 + 派生值 | 无 |
@@ -63,10 +64,11 @@ QQ 手机  ⇄  NapCat(Win)  :3000
 3. `handleEvent()` 判类型：
    - `meta_event`（心跳）→ 丢弃
    - 发送者不在 `allowUins` → 静默丢弃（不回话，不给对方任何信号）
-   - 控制词（`/任务`、`挂了`）→ 桥自己答，不唤醒会话
+   - 控制词（`/指令`、`/任务`、`挂了` 等）→ 桥自己答，不唤醒会话
    - 待审批 ≠ 空且文本能解析成允许/拒绝 → 回填 `pendingApproval`
    - 群消息且群在白名单 → 走 `handleGroupEvent`
-   - 其余 → `promptSession()`：`ensureSession()` → `sessionController.prompt()`
+   - 没接会话（总机态）→ `switchboard.route()`：程序报名单、处理「新 N」「接 N」
+   - 已接会话 → `promptSession()`：`ensureSession()` → `sessionController.prompt()`
 4. 回复：监听 `session/event`，用 `replyByTurn` 把「哪个回合的文本」对上「发去哪」，
    `sendText()` 分段发回。
 
@@ -87,7 +89,7 @@ QQ 手机  ⇄  NapCat(Win)  :3000
 
 | 文件 | 内容 |
 |---|---|
-| `state.json` | 当前绑定会话、Lily 总机、主人 QQ 号 |
+| `state.json` | 当前绑定会话（空 = 总机）、主人 QQ 号、忙时投递、在不在电脑前 |
 | `bind.log` | 绑定变更流水 |
 | `last-error.txt` | 最近一次失败（不用挂调试器） |
 | `bridge.log` | 分级流水，2MB 滚一次 |

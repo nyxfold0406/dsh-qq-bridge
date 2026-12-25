@@ -45,6 +45,7 @@ import { createModelPicker } from './model.js'
 import { createStateStore } from './state.js'
 import { createSession } from './session.js'
 import { createInbound } from './inbound.js'
+import { createSwitchboard } from './switchboard.js'
 import { createLogger } from './log.js'
 import { messageText, parseAnswer, plainText, splitText } from './text.js'
 import { sleep } from './util.js'
@@ -77,7 +78,6 @@ export function apply(ctx, config) {
   const { callApi, sendText, sendFile } = napcat
 
   let sessionId
-  let lilySessionId
   let ownerUin = ''
   // 「人现在在不在电脑前」：true = 他能点确认/看屏幕，会话别再按"他在手机上"来
   // 安排步骤；false = 按 QQ 那头的人处理。由 inbound 的说法和 QQ 消息共同维护，
@@ -102,19 +102,13 @@ export function apply(ctx, config) {
   let started = false
 
   // --------------------------------------------- 状态与绑定（src/state.js）---
-  // 三个可变状态留在桥里，state.js 通过访问器读写，避免两边各存一份。
+  // 可变状态留在桥里，state.js 通过访问器读写，避免两边各存一份。
   const qqState = {
     get sessionId() {
       return sessionId
     },
     set sessionId(value) {
       sessionId = value
-    },
-    get lilySessionId() {
-      return lilySessionId
-    },
-    set lilySessionId(value) {
-      lilySessionId = value
     },
     get ownerUin() {
       return ownerUin
@@ -145,23 +139,13 @@ export function apply(ctx, config) {
     mayEmit,
     EMIT_DENIED,
     REBIND_DENIED,
-    lilyTitle,
-    ensureLilyTitle,
-    nextLilyGeneration,
   } = createStateStore({
-    ctx,
     cfg,
     log,
     sendText,
     stateFile,
-    DEFAULTS,
     state: qqState,
     recordError,
-    // 这三个属于 src/session.js，而会话层又依赖这里的 loadState/setBinding，
-    // 所以用惰性包装穿过去，避免构造期撞上 TDZ。
-    archivedSessionIds: (...args) => archivedSessionIds(...args),
-    sessionRows: (...args) => sessionRows(...args),
-    ensureWorkspaceId: (...args) => ensureWorkspaceId(...args),
   })
 
 
@@ -190,12 +174,9 @@ export function apply(ctx, config) {
     archivedSessionIds,
     sessionUsable,
     sessionExists,
-    openFreshSwitchboard,
-    rebindToSwitchboard,
     listWorkspaces,
     ensureWorkspaceId,
     hangupToSwitchboard,
-    sweepOldSwitchboards,
   } = createSession({
     ctx,
     cfg,
@@ -207,8 +188,22 @@ export function apply(ctx, config) {
     saveState,
     appendAudit,
     setBinding,
-    lilyTitle,
-    nextLilyGeneration,
+  })
+
+  // 程序总机：没有绑定会话时接手 QQ 私聊（报号、新 N、接 N）。
+  const switchboard = createSwitchboard({
+    ctx,
+    cfg,
+    log,
+    state: qqState,
+    setBinding,
+    recordError,
+    sendText,
+    sessionRows,
+    listWorkspaces,
+    ensureWorkspaceId,
+    sessionExists,
+    DEFAULTS,
   })
 
 
@@ -365,7 +360,7 @@ export function apply(ctx, config) {
     return (
       `NapCat：${v.napcat}\n` +
       `上线自检：${selfCheckLine}\n` +
-      `绑定会话：${v.sessionId ? '…' + String(v.sessionId).slice(-8) : '（还没有）'}\n` +
+      `绑定会话：${v.sessionId ? '…' + String(v.sessionId).slice(-8) : '总机（还没接会话）'}\n` +
       `最近发消息的号：${v.ownerUin || '（还没有）'}\n` +
       `白名单：${(v.allowed || []).join(', ') || '（空，谁都不能用）'}\n` +
       `在电脑前：${v.atDesk ? '是' : '否（按手机处理）'}\n` +
@@ -395,7 +390,9 @@ export function apply(ctx, config) {
     groupModelCommandReply: (...args) => groupModelCommandReply(...args),
     groupCfg,
     promptSession: (...args) => promptSession(...args),
+    ensureSession: (...args) => ensureSession(...args),
     hangupToSwitchboard: (...args) => hangupToSwitchboard(...args),
+    handleSwitchboard: (...args) => switchboard.route(...args),
     imagePart: (...args) => imagePart(...args),
     receiveFile: (...args) => receiveFile(...args),
     saveImageToInbox: (...args) => saveImageToInbox(...args),
@@ -407,6 +404,7 @@ export function apply(ctx, config) {
     modelCommandReply: (...args) => modelCommandReply(...args),
     prompts,
     expectReply: () => replies.expectReply(),
+    cancelExpectReply: () => replies.cancelExpect(),
   })
   const { handleEvent, startInbound, stopInbound, isListening } = inbound
 
@@ -456,9 +454,6 @@ export function apply(ctx, config) {
     sessionRows,
     getOwnerUin: () => ownerUin,
     getSessionId: () => sessionId,
-    setLilySessionId: (id) => {
-      lilySessionId = id
-    },
     isListening,
     mayEmit,
     EMIT_DENIED,
@@ -469,9 +464,6 @@ export function apply(ctx, config) {
     setBinding,
     sessionExists,
     hangupToSwitchboard,
-    nextLilyGeneration,
-    lilyTitle,
-    saveState,
     recordError,
     DEFAULTS,
     markSelfSent: () => selfSent.mark(),
@@ -550,17 +542,10 @@ export function apply(ctx, config) {
       })
       .catch(() => {})
     ensureSession()
-      .then(() => ensureLilyTitle())
-      .then(() => sweepOldSwitchboards())
       .catch((error) => {
-        log.warn(`bridge: 启动清理失败：${error instanceof Error ? error.message : String(error)}`)
+        log.warn(`bridge: 读取绑定失败：${error instanceof Error ? error.message : String(error)}`)
       })
-    // 之后每 6 小时扫一次（只归档，不删除）
-    const sweepTimer = setInterval(() => {
-      sweepOldSwitchboards().catch(() => {})
-    }, 6 * 60 * 60 * 1000)
     return () => {
-      clearInterval(sweepTimer)
       stopInbound()
       prompts.cancelAll()
       replies.clear()

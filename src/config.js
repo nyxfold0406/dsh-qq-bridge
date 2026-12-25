@@ -24,7 +24,6 @@ export const DEFAULTS = {
   // 触发了「没有可用的网络适配器」，随后进程退出）。切小一点更稳。
   maxChars: 600,
   workspacesRoot: path.join(os.homedir(), 'AGENTS'),
-  switchboardDir: 'Switchboard',
   pythonPath: 'python',
   sttScript: path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'tools', 'stt.py'),
   sttModel: 'small',
